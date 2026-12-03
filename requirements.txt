@@ -1,7 +1,8 @@
-streamlit>=1.30.0
-ortools>=9.8
-pandas>=2.0.0
-numpy>=1.24.0
-plotly>=5.18.0
-openpyxl>=3.1.0
-xlsxwriter>=3.1.0
+streamlit>=1.40
+ortools>=9.10
+numpy>=1.26
+pandas>=2.1
+openpyxl>=3.1
+plotly>=5.18
+flask>=3.0
+access-parser>=0.0.6

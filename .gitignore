@@ -1,1 +1,10 @@
 __pycache__/
+
+# Simplex Planner
+planner/sample/
+planner/scenarios/
+*.simplex
+.venv/
+build/
+dist/
+*.spec

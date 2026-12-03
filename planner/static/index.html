@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Simplex Planner</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="titlebar">
+  <div class="logo"><i></i>Simplex Planner</div>
+  <div class="scn" id="scnTitle"></div>
+  <span class="dirty" id="dirty" style="display:none">unsaved</span>
+  <div class="spacer"></div>
+  <span id="week" style="opacity:.9"></span>
+  <button id="btnSave" title="Save scenario (Ctrl+S)">Save</button>
+</div>
+<div id="tabs"></div>
+<div id="ribbon"></div>
+<div id="main">
+  <div id="view"></div>
+  <div id="side" class="side"></div>
+</div>
+<div id="statusbar"></div>
+<div class="tip" id="tip"></div>
+<script src="/static/app.js"></script>
+<script src="/static/grid.js"></script>
+<script src="/static/gantt.js"></script>
+<script src="/static/wizards.js"></script>
+<script src="/static/advanced.js"></script>
+<script src="/static/features.js"></script>
+</body>
+</html>

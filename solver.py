@@ -147,6 +147,58 @@ class SolverParams:
     prep_lead_min: int = 0
     exit_lag_min: int = 0
     handover_overlap_min: int = 0
+    # ── Planner integration (all optional) ───────────────────────────────
+    # Fixed shift-type catalogue: list of (start_minute_of_day, duration_min).
+    # When set, only these shifts are candidates (on every day) instead of
+    # the generated start/length grid.
+    candidate_shift_types: Optional[List[Tuple[int, int]]] = None
+    # (start interval, duration intervals) -> weekdays 0..6 (Mon..Sun) the type may start on
+    candidate_shift_days: Optional[Dict[Tuple[int, int], set]] = None
+    # Extra objective cost per 5-min interval of the day (len 288), e.g. the
+    # Plan Control "penalties per hour"; and a fixed cost per shift.
+    # Costs are in the objective's unit (one 5-min worker interval = 1).
+    interval_cost: Optional[List[float]] = None
+    fixed_shift_cost: float = 0.0
+    # Shift-class rules: list of {"codes": [...], "max": [7], "min": [7]}
+    # limiting how many shifts of the class START per day (0 = no limit).
+    class_limits: Optional[List[Dict]] = None
+    # Task windows per occupation: list (len n_occ) of lists of
+    # (start_interval, end_interval, count) in global 5-min intervals.
+    # Each window needs at least ``count`` workers whose shift spans the
+    # WHOLE window (a task is done by one person start to finish).  This is
+    # what makes a curve plan assignable task by task.
+    task_windows: Optional[List[Optional[List[Tuple[int, int, int]]]]] = None
+    # Breaks per shift type for the task-window check: {(start_interval,
+    # duration_intervals): (after_start, before_end, break_len)} in intervals.
+    # A shift only counts for a task window if its break can be placed
+    # entirely before or after the window.
+    shift_breaks: Optional[Dict[Tuple[int, int], Tuple[int, int, int]]] = None
+    # Place breaks inside the optimisation (break-variable model): every
+    # worker on a shift with a break rule takes it at a start time on a
+    # ``break_step_min`` grid inside the window; coverage excludes workers on
+    # break.  Needs ``shift_breaks``.
+    model_breaks: bool = False
+    break_step_min: int = 15
+    # Raw task spans per occupation [(start_interval, end_interval), ...].
+    # Adds, for every interval t, a Hall-type constraint: the tasks active at
+    # t need that many workers whose shifts can do at least one of them from
+    # start to finish (and who are not on break at t).
+    task_spans: Optional[List[Optional[List[Tuple[int, int]]]]] = None
+    # Warm start: per occupation {(day, start_interval, duration_intervals): count}
+    hint: Optional[List[Optional[Dict[Tuple[int, int, int], int]]]] = None
+    # Plan Control shift restrictions / head-count rules (see
+    # planner.restrictions).  Each spec: codes (None = all), days, multi_days,
+    # window (min_from, min_to) + mode starts|ends|overlaps, point (minute),
+    # unit count|minutes|paid_minutes|break_count|start_times|end_times|types,
+    # min, max, min_pct, max_pct, min_avg_len, max_avg_len (minutes), cost
+    # (0 = hard rule, else penalty per unit of violation in hours-equivalent).
+    restrictions: Optional[List[Dict]] = None
+    # Planning stability (Plan Control *Planning by Analogy* / previous plan):
+    # {(day, start_interval, duration_intervals): count} of a reference plan;
+    # every shift of the new plan that repeats one of them earns
+    # ``previous_bonus`` objective units (one 5-min worker interval = 1).
+    previous_counts: Optional[Dict[Tuple[int, int, int], int]] = None
+    previous_bonus: float = 0.0
 
 
 # ── Operational buffer helpers ───────────────────────────────────────────────
@@ -218,6 +270,9 @@ class PhaseOneResult:
     coverage: np.ndarray
     status: str
     elapsed_sec: float
+    # Planned breaks when params.model_breaks is on:
+    # {shift idx: [(global break start interval, break length, workers)]}
+    breaks: Optional[Dict[int, List[Tuple[int, int, int]]]] = None
 
 
 def daily_entry_headcount(p1: PhaseOneResult) -> List[int]:
@@ -360,35 +415,46 @@ def generate_candidate_shifts(params: SolverParams) -> List[CandidateShift]:
 
     shifts: List[CandidateShift] = []
     idx = 0
+    if params.candidate_shift_types:
+        pairs = sorted({(int(st) // 5 % INTERVALS_PER_DAY, max(1, int(du) // 5))
+                        for st, du in params.candidate_shift_types})
+    else:
+        pairs = [(start, dur)
+                 for start in range(0, INTERVALS_PER_DAY, start_step)
+                 for dur in range(min_dur, max_dur + 1, dur_step)]
     for day in range(7):
-        for start in range(0, INTERVALS_PER_DAY, start_step):
-            for dur in range(min_dur, max_dur + 1, dur_step):
-                end_interval = start + dur
-                is_overnight = end_interval > INTERVALS_PER_DAY
-                is_sun_wrap = (day == 6 and is_overnight)
+        for start, dur in pairs:
+            end_interval = start + dur
+            is_overnight = end_interval > INTERVALS_PER_DAY
+            is_sun_wrap = (day == 6 and is_overnight)
 
-                if is_sun_wrap and not params.circular_week:
+            if is_sun_wrap and not params.circular_week:
+                continue
+            if is_overnight and not is_sun_wrap:
+                if day >= 6:
+                    continue  # Sunday without circular
+
+            if params.exclude_night_shifts and is_night_shift(start, dur):
+                continue
+
+            if params.candidate_shift_days:
+                allowed_days = params.candidate_shift_days.get((start, dur))
+                if allowed_days is not None and day not in allowed_days:
                     continue
-                if is_overnight and not is_sun_wrap:
-                    if day >= 6:
-                        continue  # Sunday without circular
 
-                if params.exclude_night_shifts and is_night_shift(start, dur):
+            if (params.force_exclude_shifts
+                    and _shift_code_from(start, dur)
+                    in _excl_set):
+                continue
+
+            if _allowed_mins is not None:
+                if (start * 5) % 1440 not in _allowed_mins:
+                    continue
+                if ((start + dur) * 5) % 1440 not in _allowed_mins:
                     continue
 
-                if (params.force_exclude_shifts
-                        and _shift_code_from(start, dur)
-                        in _excl_set):
-                    continue
-
-                if _allowed_mins is not None:
-                    if (start * 5) % 1440 not in _allowed_mins:
-                        continue
-                    if ((start + dur) * 5) % 1440 not in _allowed_mins:
-                        continue
-
-                shifts.append(CandidateShift(idx, day, start, dur))
-                idx += 1
+            shifts.append(CandidateShift(idx, day, start, dur))
+            idx += 1
     return shifts
 
 
@@ -472,6 +538,54 @@ def _build_multi_curve_model(
     for occ in range(n_occ):
         for s in shifts:
             model.add(x[occ][s.idx] == 0).only_enforce_if(z[s.idx].negated())
+
+    # ── Warm start ────────────────────────────────────────────────────────
+    if params.hint:
+        for occ in range(n_occ):
+            hd = params.hint[occ] if occ < len(params.hint) else None
+            if hd is None:
+                continue
+            for s in shifts:
+                v = int(hd.get((s.day, s.start_interval, s.duration_intervals), 0))
+                model.add_hint(x[occ][s.idx], v)
+        for s in shifts:
+            on = any((params.hint[o] or {}).get((s.day, s.start_interval, s.duration_intervals), 0) > 0
+                     for o in range(min(n_occ, len(params.hint))))
+            model.add_hint(z[s.idx], 1 if on else 0)
+        if callback:
+            callback("Warm start from previous solution")
+
+    # ── Break variables (worker counts per break start) ───────────────────
+    brk_vars: Dict[int, Dict[int, List[Tuple[int, int, object]]]] = {}
+    brk_cov: Dict[int, Dict[int, List[object]]] = {}
+    if params.model_breaks and params.shift_breaks:
+        step = max(1, int(params.break_step_min) // 5)
+        n_b = 0
+        for occ in range(n_occ):
+            brk_vars[occ] = {}
+            brk_cov[occ] = defaultdict(list)
+            for s in shifts:
+                spec = params.shift_breaks.get((s.start_interval, s.duration_intervals))
+                if not spec:
+                    continue
+                after, before, blen = spec
+                lo = s.global_start + after
+                hi = s.global_end - before - blen
+                if hi < lo:
+                    continue
+                pos = list(range(lo, hi + 1, step))
+                lst = []
+                for g in pos:
+                    y = model.new_int_var(0, 1000, f"b_{occ}_{s.idx}_{g}")
+                    lst.append((g, blen, y))
+                    for t in range(g, g + blen):
+                        brk_cov[occ][t % TOTAL_INTERVALS].append(y)
+                model.add(sum(v for _, _, v in lst) == x[occ][s.idx])
+                brk_vars[occ][s.idx] = lst
+                n_b += len(lst)
+        if callback:
+            callback(f"Break placement variables: {n_b}")
+    model._brk_vars = brk_vars
 
     # ── Force-include shift codes ─────────────────────────────────────────
     if params.force_include_shifts:
@@ -664,6 +778,130 @@ def _build_multi_curve_model(
         if callback:
             callback(f"Min headcount/day: {params.min_headcount_per_day}")
 
+    # ── Shift-class rules (starts per day of a set of shift codes) ───────
+    if params.class_limits:
+        for k, rule in enumerate(params.class_limits):
+            codes = set(rule.get("codes") or [])
+            for day in range(7):
+                idxs = [i for i in day_shift_idxs[day] if shifts[i].shift_code in codes]
+                if not idxs:
+                    continue
+                terms = [x[occ][i] for occ in range(n_occ) for i in idxs]
+                mx = (rule.get("max") or [0] * 7)[day]
+                mn = (rule.get("min") or [0] * 7)[day]
+                if mx and mx > 0:
+                    model.add(sum(terms) <= int(mx))
+                if mn and mn > 0:
+                    model.add(sum(terms) >= int(mn))
+        if callback:
+            callback(f"Shift-class rules: {len(params.class_limits)}")
+
+    # ── Plan Control shift restrictions / head-count rules ───────────────
+    soft_terms = []
+    if params.restrictions:
+        n_r = _add_restrictions(model, params, shifts, x, z, n_occ, day_shift_idxs, soft_terms)
+        if callback:
+            callback(f"Shift restrictions: {n_r} constraint(s)")
+
+    # ── Task-window constraints (one person per task, start to finish) ────
+    if params.task_windows:
+        off = productive_offset_intervals(params)
+        spans = []
+        sb = params.shift_breaks or {}
+        brk_of = {}
+        for s in shifts:
+            a = s.global_start + (0 if (s.global_start == 0 and not params.circular_week) else off)
+            spans.append((a, s.global_end, s.idx))
+            b = sb.get((s.start_interval, s.duration_intervals))
+            if b:
+                after, before, blen = b
+                brk_of[s.idx] = (s.global_start + after, s.global_end - before - blen, blen)
+        spans.sort()
+        starts_sorted = [a for a, _, _ in spans]
+        import bisect as _bisect
+        n_win = 0
+        for occ in range(n_occ):
+            wins = params.task_windows[occ] if occ < len(params.task_windows) else None
+            if not wins:
+                continue
+            for (wa, wb, cnt) in wins:
+                if cnt <= 0:
+                    continue
+                cover = []
+                for shift_w in ((wa, wb), (wa + TOTAL_INTERVALS, wb + TOTAL_INTERVALS)):
+                    a, b = shift_w
+                    hi = _bisect.bisect_right(starts_sorted, a)
+                    for sa, se, idx in spans[:hi]:
+                        if se < b:
+                            continue
+                        bv = brk_vars.get(occ, {}).get(idx)
+                        if bv is not None:
+                            # only workers whose break lies outside the window
+                            cover.extend(v for g, bl, v in bv if g + bl <= a or g >= b)
+                            continue
+                        bw = brk_of.get(idx)
+                        if bw:
+                            lo, bh, blen = bw
+                            if not (lo + blen <= a or bh >= b):
+                                continue       # break would fall inside the task
+                        cover.append(x[occ][idx])
+                if cover:
+                    uniq = list({id(v): v for v in cover}.values())
+                    model.add(sum(uniq) >= int(cnt))
+                    n_win += 1
+        if callback:
+            callback(f"Task-window constraints: {n_win}")
+
+    # ── Task-point (Hall) constraints ─────────────────────────────────────
+    if params.task_spans:
+        off2 = productive_offset_intervals(params)
+        spans2 = sorted(
+            (s.global_start + (0 if (s.global_start == 0 and not params.circular_week) else off2),
+             s.global_end, s.idx) for s in shifts)
+        st2 = [a for a, _, _ in spans2]
+        import bisect as _bis2
+        n_pt = 0
+        for occ in range(n_occ):
+            sp = params.task_spans[occ] if occ < len(params.task_spans) else None
+            if not sp:
+                continue
+            # shifts able to do each distinct span (whole span inside shift)
+            can = {}
+            for (a, b) in set(sp):
+                c = set()
+                for (wa, wb) in ((a, b), (a + TOTAL_INTERVALS, b + TOTAL_INTERVALS)):
+                    hi = _bis2.bisect_right(st2, wa)
+                    c.update(idx for sa, se, idx in spans2[:hi] if se >= wb)
+                can[(a, b)] = c
+            act = defaultdict(int)
+            uni = defaultdict(set)
+            for (a, b) in sp:
+                c = can[(a, b)]
+                for t in range(a, b):
+                    tt = t % TOTAL_INTERVALS
+                    act[tt] += 1
+                    uni[tt] |= c
+            bv = brk_vars.get(occ, {})
+            last_key = None
+            for tt in sorted(act):
+                U = uni[tt]
+                if not U:
+                    continue
+                key = (frozenset(U), act[tt])
+                if key == last_key and not bv:
+                    continue
+                last_key = key
+                terms = [x[occ][i] for i in U]
+                minus = [v for i in U for g, bl, v in bv.get(i, ())
+                         if g <= tt < g + bl or g <= tt + TOTAL_INTERVALS < g + bl]
+                if minus:
+                    model.add(sum(terms) - sum(minus) >= act[tt])
+                else:
+                    model.add(sum(terms) >= act[tt])
+                n_pt += 1
+        if callback:
+            callback(f"Task-point constraints: {n_pt}")
+
     # ── Per-occupation coverage constraints ───────────────────────────────
     for occ in range(n_occ):
         for t in range(TOTAL_INTERVALS):
@@ -672,17 +910,31 @@ def _build_multi_curve_model(
             covering = cov[t]
             if not covering:
                 continue
-            model.add(
-                sum(x[occ][si] for si in covering) >= int(demands[occ][t])
-            )
+            on_break = brk_cov.get(occ, {}).get(t) if brk_cov else None
+            if on_break:
+                model.add(sum(x[occ][si] for si in covering) - sum(on_break)
+                          >= int(demands[occ][t]))
+            else:
+                model.add(
+                    sum(x[occ][si] for si in covering) >= int(demands[occ][t])
+                )
     if callback:
         callback(f"Coverage constraints added for {n_occ} occupation(s)")
 
     # ── Objective ─────────────────────────────────────────────────────────
     obj_terms = []
+
+    def _shift_cost(s):
+        c = float(s.duration_intervals) + float(params.fixed_shift_cost or 0)
+        if params.interval_cost:
+            ic = params.interval_cost
+            c += sum(ic[(s.start_interval + k) % INTERVALS_PER_DAY]
+                     for k in range(s.duration_intervals))
+        return max(1, int(round(c)))
+
     for occ in range(n_occ):
         for s in shifts:
-            obj_terms.append(x[occ][s.idx] * s.duration_intervals)
+            obj_terms.append(x[occ][s.idx] * _shift_cost(s))
 
     tp = params.transition_penalty
     if tp > 0:
@@ -691,6 +943,19 @@ def _build_multi_curve_model(
         if callback:
             callback(f"Transition penalty {tp} on shared shift activation")
 
+    obj_terms.extend(soft_terms)
+    if params.previous_counts and params.previous_bonus > 0:
+        bonus = int(round(params.previous_bonus))
+        n_keep = 0
+        for s in shifts:
+            pc = int(params.previous_counts.get((s.day, s.start_interval, s.duration_intervals), 0))
+            if pc > 0:
+                y = model.new_int_var(0, pc, f"keep_{s.idx}")
+                model.add(y <= sum(x[occ][s.idx] for occ in range(n_occ)))
+                obj_terms.append(-bonus * y)
+                n_keep += 1
+        if callback:
+            callback(f"Planning stability: {n_keep} shift(s) of the reference plan rewarded")
     model.minimize(sum(obj_terms))
     if callback:
         callback("Model built – starting Phase 1 solve …")
@@ -864,9 +1129,20 @@ def solve_phase1_multi(
     solver, status_code, status_str, elapsed = _solve_cp_sat(model, params, t0)
 
     # ── Stage 4: extract results ─────────────────────────────────────────
-    return _extract_phase1_results(
+    per_occ, combined = _extract_phase1_results(
         solver, status_code, status_str, elapsed,
         x, shifts, n_occ, occ_names, callback)
+    bv = getattr(model, "_brk_vars", None)
+    if bv and status_code in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        for occ in range(n_occ):
+            out = {}
+            for idx, lst in bv.get(occ, {}).items():
+                got = [(g, bl, int(solver.value(v))) for g, bl, v in lst]
+                got = [r for r in got if r[2] > 0]
+                if got:
+                    out[idx] = got
+            per_occ[occ].breaks = out
+    return per_occ, combined
 
 
 # ── Convenience entry points ─────────────────────────────────────────────────
@@ -1103,3 +1379,122 @@ def build_weekly_report_xlsx(result: MultiCurveResult) -> bytes:
             ws_st.write(0, 0, _SHIFTTYPE_HEADER)
 
     return buf.getvalue()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Plan Control shift restrictions (optSPAlgData: Abs/Rel/Avg Min/Max
+# restrictions, start/end-time counts, shift types used, head count %)
+# ══════════════════════════════════════════════════════════════════════════════
+def _restr_selects(spec, s: "CandidateShift", day: int) -> bool:
+    if s.day != day and not spec.get("_any_day"):
+        return False
+    codes = spec.get("codes")
+    if codes is not None and s.shift_code not in codes:
+        return False
+    st = s.start_interval * 5
+    en = st + s.duration_intervals * 5
+    dr = spec.get("dur_range")
+    if dr and not (dr[0] <= en - st <= dr[1]):
+        return False
+    pt = spec.get("point")
+    if pt is not None:
+        p = int(pt)
+        return st <= p < en or st <= p + 1440 < en
+    w = spec.get("window")
+    if w:
+        a, b = int(w[0]), int(w[1])
+        if b <= a:
+            b += 1440
+        mode = spec.get("mode", "starts")
+        if mode == "starts":
+            return a <= st < b or a <= st + 1440 < b
+        if mode == "ends":
+            return a < en <= b or a < en - 1440 <= b
+        return st < b and en > a                     # overlaps
+    return True
+
+
+def _add_restrictions(model, params, shifts, x, z, n_occ, day_shift_idxs, soft_terms) -> int:
+    sb = params.shift_breaks or {}
+
+    def brk_len(s):
+        b = sb.get((s.start_interval, s.duration_intervals))
+        return b[2] if b else 0
+
+    def unit_value(unit, s):
+        if unit == "minutes":
+            return s.duration_intervals * 5
+        if unit == "paid_minutes":
+            return (s.duration_intervals - brk_len(s)) * 5
+        if unit == "break_count":
+            return 1 if brk_len(s) else 0
+        return 1
+
+    n_added = 0
+    for k, spec in enumerate(params.restrictions):
+        unit = spec.get("unit", "count")
+        days = spec.get("days") or list(range(7))
+        groups = [days] if spec.get("multi_days") else [[d] for d in days]
+        cost = float(spec.get("cost") or 0)
+        for g in groups:
+            sel = [s for d in g for s in (shifts[i] for i in day_shift_idxs[d])
+                   if _restr_selects(spec, s, d)]
+            allday = [shifts[i] for d in g for i in day_shift_idxs[d]]
+            if unit in ("start_times", "end_times", "types"):
+                buckets = defaultdict(list)
+                for s in sel:
+                    key = (s.day, s.start_interval) if unit == "start_times" else \
+                          (s.global_end % (7 * INTERVALS_PER_DAY)) if unit == "end_times" else s.idx
+                    buckets[key].append(s.idx)
+                used = []
+                for key, idxs in buckets.items():
+                    if len(idxs) == 1:
+                        used.append(z[idxs[0]])
+                        continue
+                    u = model.new_bool_var(f"ru_{k}_{len(used)}")
+                    for i in idxs:
+                        model.add_implication(z[i], u)
+                    model.add_bool_or([z[i] for i in idxs]).only_enforce_if(u)
+                    used.append(u)
+                expr = sum(used) if used else 0
+            else:
+                expr = sum(x[o][s.idx] * unit_value(unit, s) for o in range(n_occ) for s in sel)
+
+            def bound(lhs_minus_rhs_le_zero, name, factor=1.0):
+                nonlocal n_added
+                if cost > 0:
+                    sl = model.new_int_var(0, 10 ** 7, f"rs_{k}_{name}_{n_added}")
+                    model.add(lhs_minus_rhs_le_zero <= sl)
+                    # cost is per shift (or per hour for minute units), in
+                    # hours of shift time: one hour = 12 objective units
+                    w = cost * 12 / (60 if unit in ("minutes", "paid_minutes") else 1)
+                    soft_terms.append(sl * max(1, int(round(w / factor))))
+                else:
+                    model.add(lhs_minus_rhs_le_zero <= 0)
+                n_added += 1
+
+            if not sel and unit not in ("start_times", "end_times", "types"):
+                if spec.get("min") not in (None, "") and float(spec["min"]) > 0 and cost == 0:
+                    continue                         # nothing can satisfy it; skip
+            mx, mn = spec.get("max"), spec.get("min")
+            if mx not in (None, ""):
+                bound(expr - int(round(float(mx))), "max")
+            if mn not in (None, "") and float(mn) > 0:
+                bound(int(round(float(mn))) - expr, "min")
+            if unit not in ("start_times", "end_times", "types"):
+                tot = sum(x[o][s.idx] * unit_value(unit, s) for o in range(n_occ) for s in allday)
+                p = spec.get("max_pct")
+                if p not in (None, ""):
+                    bound(expr * 100 - tot * int(round(float(p))), "maxpct", 100)
+                p = spec.get("min_pct")
+                if p not in (None, "") and float(p) > 0:
+                    bound(tot * int(round(float(p))) - expr * 100, "minpct", 100)
+            cnt = sum(x[o][s.idx] for o in range(n_occ) for s in sel)
+            mins = sum(x[o][s.idx] * s.duration_intervals * 5 for o in range(n_occ) for s in sel)
+            a = spec.get("max_avg_len")
+            if a not in (None, "") and sel:
+                bound(mins - cnt * int(round(float(a))), "maxavg")
+            a = spec.get("min_avg_len")
+            if a not in (None, "") and sel:
+                bound(cnt * int(round(float(a))) - mins, "minavg")
+    return n_added

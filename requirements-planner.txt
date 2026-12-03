@@ -1,0 +1,7 @@
+# Simplex Planner (desktop app) — Python 3.10+
+flask>=3.0
+ortools>=9.10
+numpy>=1.26
+pandas>=2.1
+openpyxl>=3.1
+access-parser>=0.0.6
